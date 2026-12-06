@@ -14,63 +14,267 @@ var numOptions;
 var numSongs;
 var hardmode;
 
-// Get the hash of the url
-const hash = window.location.hash
-    .substring(1)
-    .split('&')
-    .reduce(function (initial, item) {
-        if (item) {
-            var parts = item.split('=');
-            initial[parts[0]] = decodeURIComponent(parts[1]);
-        }
-        return initial;
-    }, {});
-window.location.hash = '';
-
-// Set token
-let _token = hash.access_token;
+var _token;
+var userId;
 
 const authEndpoint = 'https://accounts.spotify.com/authorize';
+const tokenEndpoint = 'https://accounts.spotify.com/api/token';
 
-// Replace with your app's client ID, redirect URI and desired scopes
+// Replace with your app's client ID, redirect URI and desired scopes.
+// Both redirect URIs must be registered in the Spotify developer dashboard.
+// Spotify no longer accepts "localhost" (use 127.0.0.1) and only allows plain
+// http for loopback addresses.
 const clientId = '96e1183ff4d14390a4afd7902e2ac80d';
-const redirectUri = 'https://dogatekin.github.io/molto-vivace/'; // online
-// const redirectUri = 'http://localhost:5500/index.html'; // local
+const redirectUri = window.location.hostname === '127.0.0.1'
+    ? 'http://127.0.0.1:5500/index.html' // local
+    : 'https://dogatekin.github.io/molto-vivace/'; // online
 const scopes = [
     'streaming',
-    'user-modify-playback-state'
+    'user-read-email',
+    'user-read-private',
+    'user-modify-playback-state',
+    'playlist-read-private',
+    'playlist-read-collaborative'
 ];
 
-// If there is no token, redirect to Spotify authorization
-if (!_token) {
-    window.location = `${authEndpoint}?client_id=${clientId}&redirect_uri=${redirectUri}&scope=${scopes.join('%20')}&response_type=token&show_dialog=true`;
+// ---------- Authorization Code with PKCE ----------
+// (Spotify removed the implicit grant flow, response_type=token, in Nov 2025.)
+
+function randomString(length) {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const values = crypto.getRandomValues(new Uint8Array(length));
+    return Array.from(values, v => chars[v % chars.length]).join('');
 }
 
+async function codeChallenge(verifier) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+    return btoa(String.fromCharCode(...new Uint8Array(digest)))
+        .replace(/=/g, '').replace(/\+/g, '-').replace(/\//g, '_');
+}
+
+async function redirectToSpotify() {
+    const verifier = randomString(64);
+    const state = randomString(16);
+    localStorage.setItem('code_verifier', verifier);
+    localStorage.setItem('auth_state', state);
+
+    const params = new URLSearchParams({
+        client_id: clientId,
+        response_type: 'code',
+        redirect_uri: redirectUri,
+        scope: scopes.join(' '),
+        code_challenge_method: 'S256',
+        code_challenge: await codeChallenge(verifier),
+        state: state,
+        show_dialog: 'true'
+    });
+    window.location = `${authEndpoint}?${params}`;
+}
+
+function saveToken(data) {
+    localStorage.setItem('access_token', data.access_token);
+    localStorage.setItem('expires_at', Date.now() + data.expires_in * 1000);
+    if (data.refresh_token) {
+        localStorage.setItem('refresh_token', data.refresh_token);
+    }
+    return data.access_token;
+}
+
+async function requestToken(body) {
+    const response = await fetch(tokenEndpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ client_id: clientId, ...body })
+    });
+    if (!response.ok) {
+        throw new Error(`Token request failed: ${response.status} ${await response.text()}`);
+    }
+    return saveToken(await response.json());
+}
+
+async function getToken() {
+    const params = new URLSearchParams(window.location.search);
+
+    // Returning from Spotify: exchange the code for a token
+    if (params.has('code') || params.has('error')) {
+        const code = params.get('code');
+        const error = params.get('error');
+        const stateOk = params.get('state') === localStorage.getItem('auth_state');
+        const verifier = localStorage.getItem('code_verifier');
+        localStorage.removeItem('auth_state');
+        localStorage.removeItem('code_verifier');
+        // Clean the code out of the address bar
+        window.history.replaceState({}, document.title, window.location.pathname);
+
+        if (error) {
+            throw new Error(`Spotify authorization failed: ${error}`);
+        }
+        if (stateOk && verifier) {
+            return requestToken({
+                grant_type: 'authorization_code',
+                code: code,
+                redirect_uri: redirectUri,
+                code_verifier: verifier
+            });
+        }
+    }
+
+    // Reuse a stored token while it's valid, refresh it if it expired
+    const stored = localStorage.getItem('access_token');
+    const expiresAt = Number(localStorage.getItem('expires_at'));
+    if (stored && Date.now() < expiresAt - 60 * 1000) {
+        return stored;
+    }
+    const refreshToken = localStorage.getItem('refresh_token');
+    if (refreshToken) {
+        try {
+            return await requestToken({ grant_type: 'refresh_token', refresh_token: refreshToken });
+        } catch (e) {
+            console.warn(e);
+            localStorage.removeItem('refresh_token');
+        }
+    }
+
+    // No usable token: go log in
+    await redirectToSpotify();
+    return new Promise(() => {}); // page is navigating away
+}
+
+function showError(message) {
+    console.error(message);
+    let el = document.createElement("p");
+    el.className = "error";
+    el.style.color = "darkred";
+    el.textContent = message;
+    document.getElementById("test").appendChild(el);
+}
+
+$(document).ajaxError(function (event, xhr, settings) {
+    let detail = xhr.responseJSON && xhr.responseJSON.error
+        ? (xhr.responseJSON.error.message || xhr.responseJSON.error)
+        : xhr.statusText;
+    showError(`Spotify API error ${xhr.status} (${settings.type} ${settings.url.split('?')[0]}): ${detail}`);
+    if (xhr.status === 401) {
+        // Token was rejected: forget it so a reload logs in again
+        localStorage.removeItem('access_token');
+        localStorage.removeItem('expires_at');
+    }
+});
+
+// Count messages from the SDK's hidden playback frame (for diagnostics)
+var sdkFrameMessages = 0;
+window.addEventListener('message', e => {
+    if (e.origin === 'https://sdk.scdn.co') {
+        sdkFrameMessages++;
+    }
+});
+
+var resolvePlayerReady;
+const playerReady = new Promise(resolve => { resolvePlayerReady = resolve; });
+
+const tokenPromise = getToken().then(token => {
+    _token = token;
+    return token;
+}).catch(e => {
+    console.error(e);
+    document.getElementById('menu').innerHTML =
+        `Couldn't log in to Spotify (${e.message}). <a href="${window.location.pathname}">Try again</a>.`;
+    throw e;
+});
+
+tokenPromise.then(getPlaylists);
+
 // Set up the Web Playback SDK
-window.onSpotifyPlayerAPIReady = () => {
+window.onSpotifyWebPlaybackSDKReady = async () => {
+    await tokenPromise;
+
+    // Diagnostics, shown if the player never becomes ready
+    let sdkAskedForToken = false;
+    let connectResult = 'pending';
+    let playerReported = false;
+
     player = new Spotify.Player({
-        name: 'Web Playback SDK Template',
+        name: 'Molto Vivace',
         getOAuthToken: cb => {
-            cb(_token);
+            sdkAskedForToken = true;
+            getToken().then(token => {
+                _token = token;
+                cb(token);
+            });
         }
     });
 
+    function playerError(message) {
+        playerReported = true;
+        showError(message);
+    }
+
     // Error handling
-    player.on('initialization_error', e => console.error(e));
-    player.on('authentication_error', e => console.error(e));
-    player.on('account_error', e => console.error(e));
-    player.on('playback_error', e => console.error(e));
+    player.on('initialization_error', e => playerError(`Spotify player couldn't start in this browser: ${e.message}`));
+    player.on('authentication_error', e => playerError(`Spotify player authentication failed: ${e.message}`));
+    player.on('account_error', e => playerError(`Spotify player account error (playback needs Spotify Premium): ${e.message}`));
+    player.on('playback_error', e => showError(`Spotify playback error: ${e.message}`));
+    player.on('autoplay_failed', () => showError('The browser blocked autoplay. Click somewhere on the page and try again.'));
+    player.on('not_ready', data => playerError(`Spotify player went offline (device ${data.device_id}).`));
 
     // Ready
     player.on('ready', data => {
         console.log('Ready with Device ID', data.device_id);
         deviceID = data.device_id
-
-        getPlaylists()
+        playerReported = true;
+        resolvePlayerReady();
     });
 
     // Connect to the player!
-    player.connect();
+    player.connect().then(ok => { connectResult = ok; });
+
+    setTimeout(async () => {
+        if (playerReported) {
+            return;
+        }
+        let drm = await drmSupport();
+        let frame = document.querySelector('iframe[src^="https://sdk.scdn.co/embedded"]');
+        if (navigator.onLine === false) {
+            showError(
+                "Your browser reports that it is offline (navigator.onLine is false), so the " +
+                "Spotify player is waiting for the connection to come back before it starts. " +
+                "This can be caused by a VPN, proxy or network adapter setup, or by the network " +
+                "throttling setting in DevTools (Network tab) being set to Offline."
+            );
+        }
+        if (frame && sdkFrameMessages === 0) {
+            showError(
+                "The Spotify player's hidden frame (sdk.scdn.co) never loaded. This is usually " +
+                "an ad, tracker or privacy blocker extension. Allow this site in it, or try a " +
+                "private/incognito window, then reload."
+            );
+        }
+        showError(
+            "The Spotify player hasn't started after 15 seconds. " +
+            `Diagnostics: SDK asked for login token: ${sdkAskedForToken ? 'yes' : 'no'}; ` +
+            `connect() result: ${connectResult}; SDK frame present: ${frame ? 'yes' : 'no'}; ` +
+            `messages from SDK frame: ${sdkFrameMessages}; DRM support: ${drm}; ` +
+            `online: ${navigator.onLine}; ` +
+            `network estimate: ${navigator.connection ? navigator.connection.effectiveType + ', ' + navigator.connection.rtt + ' ms' : 'n/a'}; ` +
+            `browser: ${navigator.userAgent}`
+        );
+    }, 15000);
+}
+
+// The SDK needs encrypted media (DRM) support to play anything
+async function drmSupport() {
+    const config = [{
+        initDataTypes: ['cenc'],
+        audioCapabilities: [{ contentType: 'audio/mp4; codecs="mp4a.40.2"' }]
+    }];
+    let found = [];
+    for (let system of ['com.widevine.alpha', 'com.apple.fps', 'com.microsoft.playready']) {
+        try {
+            await navigator.requestMediaKeySystemAccess(system, config);
+            found.push(system);
+        } catch (e) { }
+    }
+    return found.length ? found.join(', ') : 'none';
 }
 
 // Play a specified track on the Web Playback SDK's device ID
@@ -86,10 +290,26 @@ function play(device_id, uri) {
 }
 
 function appendPlaylists(newPlaylists) {
-    playlists = playlists.concat(newPlaylists)
+    // Since Feb 2026 Spotify only returns the tracks of playlists the user
+    // owns or collaborates on, so only offer those.
+    playlists = playlists.concat(newPlaylists.filter(p =>
+        p && (p.collaborative || (p.owner && p.owner.id === userId))
+    ))
 }
 
 function getPlaylists() {
+    $.ajax({
+        async: false,
+        url: "https://api.spotify.com/v1/me",
+        type: "GET",
+        beforeSend: function (xhr) {
+            xhr.setRequestHeader('Authorization', 'Bearer ' + _token);
+        },
+        success: function (data) {
+            userId = data.id;
+        }
+    });
+
     $.ajax({
         async: false,
         url: "https://api.spotify.com/v1/me/playlists?limit=50",
@@ -123,6 +343,11 @@ function getPlaylists() {
 function createMenu() {
     var menu = document.getElementById("menu");
 
+    if (playlists.length === 0) {
+        showError("No playlists found that you own or collaborate on. Spotify only shares the songs of those playlists now, so copy one into a playlist of your own to quiz yourself on it.");
+        return;
+    }
+
     //Create and append select list
     var selectList = document.createElement("select");
     selectList.setAttribute("id", "selectList");
@@ -134,13 +359,17 @@ function createMenu() {
     for (let playlist of playlists) {
         var option = document.createElement("option");
         option.setAttribute("value", playlist.id);
-        option.text = `${playlist.owner.display_name} – ${playlist.name} (${playlist.tracks.total})`;
+        let count = (playlist.items || playlist.tracks || {}).total;
+        option.text = `${playlist.owner.display_name} – ${playlist.name}` + (count !== undefined ? ` (${count})` : '');
         selectList.appendChild(option);
     }
 }
 
 function selectPlaylist() {
-    player.activateElement();
+    // Must run inside the click, so browsers allow audio to start
+    if (player) {
+        player.activateElement();
+    }
 
     numOptions = document.getElementById("numOptions").value;
     numSongs = document.getElementById("numSongs").value;
@@ -154,8 +383,15 @@ function selectPlaylist() {
     getTracks(selectedPlaylist);
 }
 
-function appendTracks(tracks) {
-    trackList = trackList.concat(tracks)
+function appendTracks(entries) {
+    // Playlist entries are now { item: {...} } (previously { track: {...} }).
+    // Normalise to { track } and skip episodes, local files and removed tracks.
+    for (let entry of entries) {
+        let track = entry && (entry.item || entry.track);
+        if (track && track.type === 'track' && !track.is_local && track.uri) {
+            trackList.push({ track: track });
+        }
+    }
 }
 
 function getTracks(playlist_id = "3Y2s9qvglOXfjEINuMkspX") {
@@ -166,12 +402,12 @@ function getTracks(playlist_id = "3Y2s9qvglOXfjEINuMkspX") {
             xhr.setRequestHeader('Authorization', 'Bearer ' + _token);
         },
         success: function (response) {
-            let numTracks = response.tracks.total
+            let numTracks = (response.items || response.tracks || {}).total || 0
 
             for (let i = 0; i < Math.ceil(numTracks / 100); i++) {
                 $.ajax({
                     async: false,
-                    url: `https://api.spotify.com/v1/playlists/${playlist_id}/tracks?offset=${100*i}`,
+                    url: `https://api.spotify.com/v1/playlists/${playlist_id}/items?limit=100&offset=${100*i}`,
                     type: "GET",
                     beforeSend: function (xhr) {
                         xhr.setRequestHeader('Authorization', 'Bearer ' + _token);
@@ -182,7 +418,10 @@ function getTracks(playlist_id = "3Y2s9qvglOXfjEINuMkspX") {
                 });
             }
 
-            playGame();
+            if (!deviceID) {
+                document.getElementById("menu").innerHTML = "Waiting for the Spotify player to start…";
+            }
+            playerReady.then(playGame);
         }
     });
 }
