@@ -13,6 +13,9 @@ var totalTime = 0;
 var numOptions;
 var numSongs;
 var hardmode;
+var gameId = 0; // bumped on every new game / back to menu, so stale callbacks stop
+var nextSongTimeout;
+var songPlaying = false;
 
 var _token;
 var userId;
@@ -375,12 +378,42 @@ function selectPlaylist() {
     numSongs = document.getElementById("numSongs").value;
     hardmode = document.getElementById("hardmode").checked;
 
-    let form = document.getElementById("form")
-    form.parentNode.removeChild(form)
+    document.getElementById("form").style.display = "none";
+    document.getElementById("backButton").style.display = "";
 
     let selectList = document.getElementById("selectList");
     let selectedPlaylist = selectList.options[selectList.selectedIndex].value;
-    getTracks(selectedPlaylist);
+
+    gameId++;
+    trackList = [];
+    document.getElementById("menu").innerHTML = "Loading songs…";
+    getTracks(selectedPlaylist, gameId);
+}
+
+function backToMenu() {
+    // Invalidate anything still pending from the current game
+    gameId++;
+    clearTimeout(nextSongTimeout);
+    clearInterval(timeInterval);
+    if (player && songPlaying) {
+        player.pause();
+    }
+    songPlaying = false;
+    trackList = [];
+    remaining = [];
+
+    let test = document.getElementById("test");
+    let menu = document.getElementById("menu");
+    test.style.textAlign = "";
+    menu.style.display = "";
+    menu.style.textAlign = "";
+    menu.innerHTML = "Choose one of your playlists to start:<br><br>";
+    document.getElementById("score").innerHTML = "";
+    document.getElementById("time").innerHTML = "";
+    document.getElementById("form").style.display = "";
+    document.getElementById("backButton").style.display = "none";
+
+    createMenu();
 }
 
 function appendTracks(entries) {
@@ -394,7 +427,7 @@ function appendTracks(entries) {
     }
 }
 
-function getTracks(playlist_id = "3Y2s9qvglOXfjEINuMkspX") {
+function getTracks(playlist_id, thisGame) {
     $.ajax({
         url: `https://api.spotify.com/v1/playlists/${playlist_id}`,
         type: "GET",
@@ -402,6 +435,9 @@ function getTracks(playlist_id = "3Y2s9qvglOXfjEINuMkspX") {
             xhr.setRequestHeader('Authorization', 'Bearer ' + _token);
         },
         success: function (response) {
+            if (thisGame !== gameId) {
+                return; // went back to the menu meanwhile
+            }
             let numTracks = (response.items || response.tracks || {}).total || 0
 
             for (let i = 0; i < Math.ceil(numTracks / 100); i++) {
@@ -421,7 +457,11 @@ function getTracks(playlist_id = "3Y2s9qvglOXfjEINuMkspX") {
             if (!deviceID) {
                 document.getElementById("menu").innerHTML = "Waiting for the Spotify player to start…";
             }
-            playerReady.then(playGame);
+            playerReady.then(() => {
+                if (thisGame === gameId) {
+                    playGame();
+                }
+            });
         }
     });
 }
@@ -461,6 +501,9 @@ function playGame() {
     menu.style.display = "inline-block"
     menu.style.textAlign = "left"
 
+    correct = 0
+    total = 0
+    totalTime = 0
     score.innerHTML = "Score: 0 / 0"
     time.innerHTML = "Time: 0.0"
 
@@ -475,7 +518,8 @@ function playGame() {
     if (remaining.length > 0 && numSongs > 0) {
         nextSong()
     } else {
-        console.log("There are no songs here!")
+        clearInterval(timeInterval)
+        menu.innerHTML = "There are no playable songs in this playlist."
     }
 }
 
@@ -526,6 +570,7 @@ function nextSong() {
     }
 
     play(deviceID, current.track.uri)
+    songPlaying = true
 
     start = (new Date()).getTime();
 
@@ -554,7 +599,11 @@ function select(button) {
 
     total++;
 
-    setTimeout(function () {
+    let thisGame = gameId;
+    nextSongTimeout = setTimeout(function () {
+        if (thisGame !== gameId) {
+            return;
+        }
         document.getElementById("score").innerHTML = `Score: ${correct} / ${total}`;
 
         // Clear and get ready for next song
@@ -570,8 +619,9 @@ function select(button) {
             let time = document.getElementById("time")
             time.innerHTML = `Total time: ${(Math.round((totalTime * 10)) / 10).toFixed(1)}`
 
+            // Keep the player connected so another playlist can be played
             player.pause()
-            player.disconnect()
+            songPlaying = false
 
             menu.innerHTML = "<h3>Congratulations!<br></h3>"
         }

@@ -125,6 +125,18 @@ select {
   color: #fff;
 }
 
+.btn-outline {
+  background: transparent;
+  color: var(--salmon-dark);
+  border: 2px solid var(--salmon);
+  margin-top: 8px;
+}
+
+.btn-outline:hover {
+  background: var(--salmon);
+  color: #fff;
+}
+
 .btn:active {
   transform: scale(0.98);
 }

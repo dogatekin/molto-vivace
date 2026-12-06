@@ -6,12 +6,12 @@
   <meta charset="utf-8">
   <meta http-equiv="X-UA-Compatible" content="IE=edge">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="stylesheet" type="text/css" href="./style.css?v=3" />
+  <link rel="stylesheet" type="text/css" href="./style.css?v=4" />
   <script src="https://code.jquery.com/jquery-3.2.1.min.js"
     integrity="sha256-hwg4gsxgFZhOsEEamdOYGBf13FyQuiTwlAQgxVSNgt4=" crossorigin="anonymous"></script>
 
   <!-- Include our Javascript (before the SDK, so its ready callback exists) -->
-  <script src="script.js?v=6" defer></script>
+  <script src="script.js?v=7" defer></script>
 
   <!-- Include the Web Playback SDK -->
   <script src="https://sdk.scdn.co/spotify-player.js" defer></script>
@@ -32,6 +32,7 @@
     <h4 id="menu">Choose one of your playlists to start:<br><br></h4>
     <h5 id="score"></h5>
     <h6 id="time"></h6>
+    <p><button id="backButton" class="btn btn-outline" style="display:none" onclick="backToMenu()">Back to menu</button></p>
   </div>
 
   <footer>
